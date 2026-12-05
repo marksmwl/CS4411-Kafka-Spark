@@ -1,0 +1,27 @@
+# E1c: the real bars pipeline. Sustained throughput (decision D5) and bar latency p50/p95/p99 while
+# varying partitions at the default trigger, and the trigger at the default partition count (the
+# reduced 6-cell grid). Realtime mode only: latency needs wall-clock event times.
+# Ladder from capacity measurements: one-minute probes kept up at 40k/s, and the first full run
+# (2026-11-12, 6 partitions, 1 s trigger) kept up at 60k/s with a flat lag slope, so the ladder is
+# 30k, 60k, 90k (90k is near what the generator can produce while Spark shares the 4 cores; a step
+# the generator cannot reach is marked generator_limited). One bisection after the first failing
+# step. Each step is a five-minute run (proposal).
+params:
+  repeats: 3
+  duration_s: 300
+  warmup_s: 70              # skip the first windows: they include Spark's warm-up
+  settle_s: 10
+dry_run:
+  duration_s: 75
+  warmup_s: 0
+  settle_s: 5
+settings:
+  - {id: p6-1s, partitions: 6, trigger: 1 second, rates: [30000, 60000, 90000], dry_run: {rates: [1000]}}
+  - {id: p1-1s, partitions: 1, trigger: 1 second, rates: [30000, 60000, 90000], dry_run: {skip: true}}
+  - {id: p3-1s, partitions: 3, trigger: 1 second, rates: [30000, 60000, 90000], dry_run: {skip: true}}
+  - {id: p6-100ms, partitions: 6, trigger: 100 milliseconds, rates: [30000, 60000, 90000], dry_run: {skip: true}}
+  - {id: p6-500ms, partitions: 6, trigger: 500 milliseconds, rates: [30000, 60000, 90000], dry_run: {skip: true}}
+  - {id: p6-5s, partitions: 6, trigger: 5 seconds, rates: [30000, 60000, 90000], dry_run: {skip: true}}
+  # Baseline for the trigger sweep, re-run beside it: the VM moved to a different CPU (2.30 to 2.10 GHz)
+  # between the partition sweep and the trigger sweep. Compare the triggers only with this setting, measured on the same hardware.
+  - {id: p6-1s-b, partitions: 6, trigger: 1 second, rates: [30000, 60000, 90000], dry_run: {skip: true}}

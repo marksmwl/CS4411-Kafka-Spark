@@ -1,0 +1,264 @@
+# Market-data pipeline. Start everything with: docker compose up --build
+# Fixed project name: volume names (market-pipeline_<volume>) do not depend on the clone's folder name.
+name: market-pipeline
+# Image tags default to pinned versions; .env.example lists the same values.
+
+x-kafka-common: &kafka-common
+  image: ${KAFKA_IMAGE:-apache/kafka:4.4.0}
+  restart: "no"
+  environment: &kafka-env
+    CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"      # shared by all 3 nodes (KRaft)
+    KAFKA_PROCESS_ROLES: broker,controller     # combined mode: every node is a broker and a controller
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+    # Durability settings
+    KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+    KAFKA_MIN_INSYNC_REPLICAS: 2
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+    KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"   # topics only come from kafka-init, so settings are never silently defaulted
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_LOG_DIRS: /var/lib/kafka/data
+    KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms1g -Xmx1g}
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    interval: 10s
+    timeout: 20s
+    retries: 12
+    start_period: 30s
+
+services:
+  kafka-1:
+    <<: *kafka-common
+    hostname: kafka-1
+    container_name: kafka-1
+    ports: ["29092:29092"]            # host access: localhost:29092
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092,EXTERNAL://localhost:29092
+    volumes: [kafka-1-data:/var/lib/kafka/data]
+
+  kafka-2:
+    <<: *kafka-common
+    hostname: kafka-2
+    container_name: kafka-2
+    ports: ["29093:29093"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9092,EXTERNAL://localhost:29093
+    volumes: [kafka-2-data:/var/lib/kafka/data]
+
+  kafka-3:
+    <<: *kafka-common
+    hostname: kafka-3
+    container_name: kafka-3
+    ports: ["29094:29094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:9092,EXTERNAL://localhost:29094
+    volumes: [kafka-3-data:/var/lib/kafka/data]
+
+  # Creates the topics, then exits. Safe to run again.
+  kafka-init:
+    image: ${KAFKA_IMAGE:-apache/kafka:4.4.0}
+    container_name: kafka-init
+    restart: "no"
+    depends_on:
+      kafka-1: {condition: service_healthy}
+      kafka-2: {condition: service_healthy}
+      kafka-3: {condition: service_healthy}
+    environment:
+      TRADES_PARTITIONS: ${TRADES_PARTITIONS:-6}
+    volumes: [./infra/kafka/create-topics.sh:/create-topics.sh:ro]
+    entrypoint: ["/bin/bash", "/create-topics.sh"]
+
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:18.6}
+    container_name: postgres
+    restart: "no"
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"]   # set POSTGRES_HOST_PORT if 5432 is taken or reserved (Windows)
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pipeline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-locally}
+      POSTGRES_DB: ${POSTGRES_DB:-market}
+    volumes:
+      - postgres-data:/var/lib/postgresql     # PostgreSQL 18+ images keep data in a versioned subdirectory of this path
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:13.3.0}
+    container_name: grafana
+    restart: "no"
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pipeline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-locally}
+      POSTGRES_DB: ${POSTGRES_DB:-market}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"        # demo convenience: dashboard opens without login (viewer only)
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: dark
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  # Trade generator (T10). Default: the live demo, virtual mode at 30x so alerts appear after about
+  # 80 seconds (decision D3), with shocks continuing after the warm-up (GEN-5). 480 virtual minutes
+  # take 16 wall minutes; then a __FLUSH__ trade closes the last windows and the generator exits.
+  generator:
+    build:
+      context: .
+      dockerfile: infra/generator/Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.13.18-slim-bookworm}
+    image: pipeline-generator:local
+    container_name: generator
+    restart: "no"
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+    command:
+      - --mode=virtual
+      - --speed=${GENERATOR_SPEED:-30}
+      - --minutes=${GENERATOR_MINUTES:-480}
+      - --seed=42
+      - --shock-rate-per-min=0.2
+      - --acks=all
+    volumes:
+      - ./data:/data:ro
+      - ./runs:/runs
+
+  # Live demo producer (T27): Coinbase public trades, captured to runs/captures/, falling back to the
+  # newest capture when the feed is silent for 30 s. Profile live; use instead of `generator`:
+  #   make demo-live          make demo-offline (replay the newest capture, no network)
+  coinbase:
+    profiles: [live]
+    image: pipeline-generator:local
+    container_name: coinbase
+    restart: "no"
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+    command:
+      - --mode=live-coinbase
+      - --save=/runs/captures/coinbase-live.jsonl
+      - --capture-dir=/runs/captures
+      - --fallback-after=30
+      - --acks=all
+      - --products=BTC-USD,ETH-USD,SOL-USD,XRP-USD,DOGE-USD,ADA-USD,AVAX-USD,LINK-USD,LTC-USD,BCH-USD
+    volumes:
+      - ./runs:/runs
+
+  # Spark Structured Streaming bars and alerts job (T11, T12, T15). local[4] in one container (decision D2).
+  spark-bars:
+    build: &spark-build
+      context: .
+      dockerfile: infra/spark/Dockerfile
+      args:
+        SPARK_IMAGE: ${SPARK_IMAGE:-spark:4.2.1-scala2.13-java17-python3-ubuntu}
+        SPARK_KAFKA_CONNECTOR: ${SPARK_KAFKA_CONNECTOR:-org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.1}
+    image: pipeline-spark:local
+    container_name: spark-bars
+    restart: "no"
+    init: true     # tini as PID 1, so the JVM is an ordinary process and SIGKILL reaches it (SPK-10)
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      postgres: {condition: service_healthy}
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master=local[4]
+      - --driver-memory=${SPARK_DRIVER_MEMORY:-2g}
+      - --conf=spark.sql.shuffle.partitions=${SPARK_SHUFFLE_PARTITIONS:-4}
+      - --conf=spark.sql.session.timeZone=UTC
+      - --conf=spark.ui.showConsoleProgress=false
+      - /app/bars_job.py
+    environment:
+      HOME: /tmp
+      PG_DSN: postgresql://${POSTGRES_USER:-pipeline}:${POSTGRES_PASSWORD:-change-me-locally}@postgres:5432/${POSTGRES_DB:-market}
+      STARTING_OFFSETS: ${STARTING_OFFSETS:-earliest}
+      MAX_OFFSETS_PER_TRIGGER: ${MAX_OFFSETS_PER_TRIGGER:-}
+      TRIGGER_INTERVAL: ${TRIGGER_INTERVAL:-1 second}
+      WATERMARK_DELAY: ${WATERMARK_DELAY:-10 seconds}
+      SINK_MODE: ${SINK_MODE:-upsert}
+      FAULT_AFTER_BATCH: ${FAULT_AFTER_BATCH:-}      # SPK-10, Experiment 4: crash after batch N commits
+      CHECKPOINT_DIR: /checkpoints/bars
+    volumes:
+      - spark-checkpoint:/checkpoints    # survives container kills (INF-5, Experiments 3 and 4)
+    cpus: 4
+    mem_limit: ${SPARK_MEM_LIMIT:-3g}
+    ports: ["127.0.0.1:4040:4040"]     # Spark UI
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4040/api/v1/applications >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+  # Pass-through job (T22): trades -> passthrough_out, micro-batch or continuous. Benchmarks only
+  # (profile bench); never run it together with spark-bars when measuring, they share the 4 cores (PTJ-4).
+  spark-passthrough:
+    profiles: [bench]
+    build: *spark-build
+    image: pipeline-spark:local
+    container_name: spark-passthrough
+    restart: "no"
+    init: true
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master=local[4]
+      - --driver-memory=${SPARK_DRIVER_MEMORY:-2g}
+      - --conf=spark.sql.session.timeZone=UTC
+      - --conf=spark.ui.showConsoleProgress=false
+      - /app/passthrough_job.py
+    environment:
+      HOME: /tmp
+      PT_MODE: ${PT_MODE:-microbatch}
+      TRIGGER_INTERVAL: ${PT_TRIGGER_INTERVAL:-100 milliseconds}
+      CONTINUOUS_CHECKPOINT: ${PT_CONTINUOUS_CHECKPOINT:-1 second}
+      STARTING_OFFSETS: ${PT_STARTING_OFFSETS:-latest}
+      MAX_OFFSETS_PER_TRIGGER: ${PT_MAX_OFFSETS_PER_TRIGGER:-}
+    volumes:
+      - passthrough-checkpoint:/checkpoints
+    cpus: 4
+    mem_limit: ${SPARK_MEM_LIMIT:-3g}
+    ports: ["127.0.0.1:4041:4040"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4040/api/v1/applications >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  postgres-data:
+  grafana-data:
+  spark-checkpoint:
+  passthrough-checkpoint:
