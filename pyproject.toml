@@ -18,10 +18,36 @@ dev = [
     "matplotlib==3.11.2",
     "pytest>=8",
     "pyyaml>=6.0.3",
+    "ruff>=0.8",
 ]
 
 [tool.uv]
 package = false
+
+[tool.ruff]
+line-length = 110
+target-version = "py313"
+extend-exclude = ["runs", "results/raw"]
+
+# Code under spark/ runs on the Python 3.10 shipped in the official Spark image.
+per-file-target-version = { "spark/**" = "py310" }
+
+[tool.ruff.format]
+# The oracle script is the source of truth for the data; keep its bytes as delivered.
+exclude = ["tools/gen_sample_dataset.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["alert_rule", "sink", "progress_listener", "tradegen", "verify", "tools"]
+
+[tool.ruff.lint.per-file-ignores]
+# Oracle code and its verbatim copy (B007: loop variable `sym` unused).
+"tools/gen_sample_dataset.py" = ["B007", "E501", "UP"]
+"bench/summarize.py" = ["E501"]       # figure titles and labels
+"bench/config_report.py" = ["E501"]   # document text
+"verify/reference.py" = ["B007"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

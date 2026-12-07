@@ -90,9 +90,10 @@ More detail, and how to recover a broken stack: `docs/runbook.md`.
 | `verify/` | `reference.py` (the expected bars and alerts), `verify.py` (compares a run with them), `kafka_layer.py` (checks the Kafka topic against what the producer sent) |
 | `tools/` | `gen_sample_dataset.py` (defines the trade model, the bars and the alert rule) |
 | `data/sample/` | Golden dataset: 60,163 trades, the expected 4,000 bars and 23 alerts, and a checksum manifest |
-| `bench/` | Experiment runner, metric collectors, `summarize.py`; the experiments are `bench/experiments/*.yaml` |
+| `bench/` | Experiment runner, metric collectors, `summarize.py`, `config_report.py`; the experiments are `bench/experiments/*.yaml` |
+| `results/` | The results in the report: `summary.csv` (every metric, 72 runs), `figures/`, `RESULTS.md`, `MACHINE.md` (machines and versions), `CONFIGURATION.md` (settings of every experiment) |
 | `infra/` | Kafka topic script, PostgreSQL schema, Grafana dashboard and data source, Dockerfiles |
-| `scripts/` | `golden.sh` (used by `make golden`) |
+| `scripts/` | `golden.sh` (used by `make golden`); `live_check.sh` (a paced run with optional Spark and broker kills, then the verifier: `KILL_SPARK_AT=25 KILL_BROKER_AT=40 scripts/live_check.sh`) |
 | `tests/` | Unit and integration tests |
 | `docs/` | `runbook.md`: every command, the experiments, and fixes for a broken stack |
 
